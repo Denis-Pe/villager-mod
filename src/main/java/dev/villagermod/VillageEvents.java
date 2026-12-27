@@ -23,6 +23,7 @@ import net.neoforged.neoforge.event.entity.living.LivingDamageEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.living.LivingUseTotemEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
+import net.neoforged.neoforge.event.level.BlockEvent;
 import net.neoforged.neoforge.event.tick.LevelTickEvent;
 
 @EventBusSubscriber(modid = VillagerMod.MOD_ID)
@@ -52,11 +53,19 @@ public final class VillageEvents {
         if (held.is(Items.TOTEM_OF_UNDYING)) {
             settlement.giveTotem(player, founder, villager, held);
         } else if (founder == Founder.MARA && held.is(Items.IRON_INGOT) && settlement.promise() == Settlement.Promise.MADE) {
-            int taken = settlement.deliver(level, held);
-            int owed = Settlement.IRON_PER_DELIVERY - settlement.delivered();
+            // What was promised comes first. Only another click gives more than that.
+            boolean extra = settlement.owed() == 0;
+            int golemsBefore = settlement.golemCount();
+            int taken = extra ? settlement.giveExtra(level, held) : settlement.deliver(level, held);
+            int owed = settlement.owed();
+            int more = settlement.ironForGolem(level);
+            boolean raised = settlement.golemCount() > golemsBefore;
             Settlement.tell(player, founder, taken == 0 ? "I have all I need for now. Keep it for next time."
-                    : owed == 0 ? "That's all of it. You kept your word."
-                    : "Good iron. " + owed + " more and we're square.");
+                    : owed > 0 ? "Good iron. " + owed + " more and we're square."
+                    : raised ? "Look at that. You did this as much as I did."
+                    : extra ? "More than you promised? It goes straight into the golem. " + more + " to go."
+                    : "That's all of it. You kept your word." + (more > 0
+                            ? " If you can spare extra, " + more + " more would finish the golem." : ""));
         } else if (held.isEmpty()) {
             settlement.talk(level, player, founder);
         } else {
@@ -92,6 +101,20 @@ public final class VillageEvents {
             if (founder != null) {
                 settlement.onTotemUsed(level, founder);
             }
+        }
+    }
+
+    @SubscribeEvent
+    static void onPlace(BlockEvent.EntityPlaceEvent event) {
+        if (event.getLevel() instanceof ServerLevel level && event.getEntity() instanceof ServerPlayer) {
+            Settlement.get(level).onPlaced(level, event.getPos());
+        }
+    }
+
+    @SubscribeEvent
+    static void onBreak(BlockEvent.BreakEvent event) {
+        if (event.getLevel() instanceof ServerLevel level) {
+            Settlement.get(level).onBroken(event.getPos());
         }
     }
 

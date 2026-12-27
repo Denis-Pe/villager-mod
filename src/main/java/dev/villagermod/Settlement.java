@@ -46,7 +46,12 @@ import net.minecraft.world.phys.Vec3;
 
 /** Everything the prototype knows about its one village, saved with the world. */
 public class Settlement extends SavedData {
-    public static final int IRON_PER_DELIVERY = 18;
+    /** What Mara asks for each period: a little at first, more as the village and her trust grow. */
+    public static final int FIRST_ASK = 6;
+    public static final int MAX_ASK = 18;
+    private static final int ASK_PER_GOLEM = 3;
+    /** Half of the first golem is already standing when the settlers arrive. */
+    private static final int STARTING_BLOCKS = 2;
     public static final int INGOTS_PER_BLOCK = 9;
     public static final int MAX_GOLEMS = 8;
     public static final int PERIODS_BETWEEN_RAIDS = 3;
@@ -56,6 +61,10 @@ public class Settlement extends SavedData {
     private static final int RAID_TIME_LIMIT = 4800;
     private static final int RETREAT_TIME_LIMIT = 1200;
     private static final int PEACE_PERIODS = 4;
+    /** How long the village waits after the last block was placed before anyone remarks on it. */
+    private static final int LOOK_DELAY = 60;
+    private static final int LIGHTS_NOTICED = 4;
+    private static final int SECTORS_NOTICED = Surroundings.SECTORS / 4;
     private static final int ACTIVE_RANGE = 160;
     private static final String FILE = "villagermod_settlement";
 
@@ -87,6 +96,7 @@ public class Settlement extends SavedData {
     private int period;
 
     private Promise promise = Promise.NONE;
+    private int ask = FIRST_ASK;
     private int dueIn;
     private int delivered;
     private int missedInRow;
@@ -96,6 +106,7 @@ public class Settlement extends SavedData {
     @Nullable private BlockPos camp;
     private int campStrength;
     private int peaceUntil;
+    private int raidDue;
     private final Set<UUID> guards = new HashSet<>();
 
     private int raidNumber;
@@ -104,6 +115,16 @@ public class Settlement extends SavedData {
     private int raidTicks;
     private int raidDeaths;
     private final Set<UUID> raiders = new HashSet<>();
+
+    /** Lights and barriers the player placed around the village. */
+    private final Set<BlockPos> lights = new HashSet<>();
+    private final Set<BlockPos> barriers = new HashSet<>();
+    private int lookIn;
+    private boolean lit;
+    private boolean walled;
+    /** The most the village has thanked the player for: 0 nothing, 1 a start, 2 all of it. */
+    private int lightThanks;
+    private int wallThanks;
 
     // ------------------------------------------------------------------ access
 
@@ -117,7 +138,13 @@ public class Settlement extends SavedData {
     public BlockPos pad() { return pad; }
     public Resident resident(Founder founder) { return residents.get(founder); }
     public Promise promise() { return promise; }
+    public int ask() { return ask; }
+    public int owed() { return Math.max(0, ask - delivered); }
     public int delivered() { return delivered; }
+    public boolean isLit() { return lit; }
+    public boolean isWalled() { return walled; }
+    public int lightThanks() { return lightThanks; }
+    public int wallThanks() { return wallThanks; }
     public int missedInRow() { return missedInRow; }
     public int golemCount() { return golems.size(); }
     @Nullable public BlockPos camp() { return camp; }
@@ -172,6 +199,9 @@ public class Settlement extends SavedData {
         barrel = SiteBuilder.barrelPos(level, center);
         pad = SiteBuilder.padPos(level, center);
         SiteBuilder.buildVillage(level, center);
+        for (int i = 0; i < STARTING_BLOCKS; i++) {
+            level.setBlockAndUpdate(golemFrame()[i], Blocks.IRON_BLOCK.defaultBlockState());
+        }
         for (Founder founder : Founder.values()) {
             Resident resident = new Resident();
             residents.put(founder, resident);
@@ -196,14 +226,19 @@ public class Settlement extends SavedData {
     private void reset() {
         residents.clear();
         clock = period = dueIn = delivered = missedInRow = looseIron = 0;
+        ask = FIRST_ASK;
         promise = Promise.NONE;
         golems.clear();
         camp = null;
-        campStrength = peaceUntil = 0;
+        campStrength = peaceUntil = raidDue = 0;
         guards.clear();
         raidNumber = raidTicks = raidDeaths = 0;
         raidActive = retreating = false;
         raiders.clear();
+        lights.clear();
+        barriers.clear();
+        lookIn = lightThanks = wallThanks = 0;
+        lit = walled = false;
     }
 
     // -------------------------------------------------------------------- time
@@ -228,6 +263,9 @@ public class Settlement extends SavedData {
             tickRaid(level);
         }
         steerDefenders(level);
+        if (lookIn > 0 && !raidActive && (lookIn -= STEP) <= 0) {
+            lookAround(level);
+        }
         setDirty();
     }
 
@@ -261,6 +299,9 @@ public class Settlement extends SavedData {
 
     private void endPeriod(ServerLevel level) {
         period++;
+        if (!lights.isEmpty() || !barriers.isEmpty()) {
+            lookIn = LOOK_DELAY; // things also break when nobody is watching
+        }
         if (level.getDifficulty() == Difficulty.PEACEFUL) {
             return;
         }
@@ -273,8 +314,9 @@ public class Settlement extends SavedData {
         // A richer village draws more pillagers.
         campStrength += golems.size() >= 2 ? 2 : 1;
         growCamp(level);
-        int untilRaid = PERIODS_BETWEEN_RAIDS - period % PERIODS_BETWEEN_RAIDS;
-        if (untilRaid == PERIODS_BETWEEN_RAIDS) {
+        int untilRaid = raidDue - period;
+        if (untilRaid <= 0) {
+            raidDue = period + PERIODS_BETWEEN_RAIDS;
             startRaid(level);
         } else if (untilRaid == 1 && !raidActive) {
             say(level, "Scouts were seen to the " + directionTo(camp) + ". The pillagers will come soon.", ChatFormatting.YELLOW);
@@ -295,7 +337,8 @@ public class Settlement extends SavedData {
             speak(level, Founder.MARA, "Then I'll light the forge. Bring it to me, or leave it in the barrel by my door. I'm counting on you.");
         } else {
             promise = Promise.DECLINED;
-            speak(level, Founder.MARA, "I understand. Better an honest no. We'll manage how we can.");
+            speak(level, Founder.MARA, "I understand. Better an honest no. "
+                    + "If you want to help some other way, a few torches or a bit of wall would let us sleep easier.");
         }
         setDirty();
     }
@@ -305,7 +348,7 @@ public class Settlement extends SavedData {
         if (promise != Promise.MADE || !isAlive(Founder.MARA) || !stack.is(Items.IRON_INGOT)) {
             return 0;
         }
-        int taken = Math.min(stack.getCount(), IRON_PER_DELIVERY - delivered);
+        int taken = Math.min(stack.getCount(), owed());
         if (taken > 0) {
             stack.shrink(taken);
             delivered += taken;
@@ -315,8 +358,36 @@ public class Settlement extends SavedData {
         return taken;
     }
 
+    /** Iron beyond what was promised, towards the golem on the pad. Only by hand, so the barrel can hold a reserve. */
+    public int giveExtra(ServerLevel level, ItemStack stack) {
+        if (promise != Promise.MADE || !isAlive(Founder.MARA) || !stack.is(Items.IRON_INGOT)) {
+            return 0;
+        }
+        int taken = Math.min(stack.getCount(), ironForGolem(level));
+        if (taken > 0) {
+            stack.shrink(taken);
+            forge(level, taken);
+            setDirty();
+        }
+        return taken;
+    }
+
+    /** How much more iron finishes the golem on the pad. 0 when the village has all the golems it can keep. */
+    public int ironForGolem(ServerLevel level) {
+        if (golems.size() >= MAX_GOLEMS) {
+            return 0;
+        }
+        int missing = 0;
+        for (BlockPos pos : golemFrame()) {
+            if (!level.getBlockState(pos).is(Blocks.IRON_BLOCK)) {
+                missing++;
+            }
+        }
+        return Math.max(0, missing * INGOTS_PER_BLOCK - looseIron);
+    }
+
     private void collectFromBarrel(ServerLevel level) {
-        if (promise != Promise.MADE || delivered >= IRON_PER_DELIVERY
+        if (promise != Promise.MADE || owed() == 0
                 || !(level.getBlockEntity(barrel) instanceof Container container)) {
             return;
         }
@@ -326,7 +397,7 @@ public class Settlement extends SavedData {
         }
         if (taken > 0) {
             container.setChanged();
-            if (delivered >= IRON_PER_DELIVERY) {
+            if (owed() == 0) {
                 speak(level, Founder.MARA, "That's all the iron I needed, straight from the barrel. Bless you.");
             }
         }
@@ -334,15 +405,22 @@ public class Settlement extends SavedData {
 
     private void settleDelivery(ServerLevel level) {
         dueIn = periodLength();
-        boolean kept = delivered >= IRON_PER_DELIVERY;
+        boolean kept = owed() == 0;
+        int before = ask;
         delivered = 0;
         if (kept) {
             missedInRow = 0;
             changeTrust(Founder.MARA, 5, 2);
             forEachGolem(level, golem -> golem.heal(25));
+            ask = Math.min(fairAsk(), ask + ASK_PER_GOLEM);
+            if (ask > before) {
+                speak(level, Founder.MARA, "You've kept your word, and there's more to look after now. Could you manage "
+                        + ask + " iron from here on?");
+            }
         } else {
             missedInRow++;
             changeTrust(Founder.MARA, -8, -2);
+            ask = Math.min(fairAsk(), ask);
             forEachGolem(level, golem -> golem.setHealth(Math.max(10, golem.getHealth() - 25)));
             speak(level, Founder.MARA, switch (missedInRow) {
                 case 1 -> "The iron didn't come. I've had to let the forge go cold. Is everything all right?";
@@ -350,8 +428,17 @@ public class Settlement extends SavedData {
                         ? "No iron again. There's nothing standing between us and that road."
                         : "No iron again. The golems are rusting, and I can't mend them with promises.";
                 default -> "I've stopped telling the others the iron is coming.";
-            });
+            } + (ask < before ? " Bring " + ask + " next time, if that's easier." : ""));
         }
+    }
+
+    /** Nothing grows until a golem stands. After that, more golems need more upkeep, and trust lets Mara ask for more. */
+    private int fairAsk() {
+        if (golems.isEmpty()) {
+            return FIRST_ASK;
+        }
+        int trusted = Math.max(0, residents.get(Founder.MARA).trust - 10) / 10;
+        return Math.min(MAX_ASK, FIRST_ASK + ASK_PER_GOLEM * golems.size() + trusted);
     }
 
     private BlockPos[] golemFrame() {
@@ -430,6 +517,7 @@ public class Settlement extends SavedData {
                     center.getX() + (int) (Math.cos(angle) * distance), center.getZ() + (int) (Math.sin(angle) * distance));
             if (SiteBuilder.canCamp(level, spot)) {
                 camp = spot;
+                raidDue = period + PERIODS_BETWEEN_RAIDS;
                 growCamp(level);
                 say(level, "Smoke is rising to the " + directionTo(camp) + ". Someone has made camp there.", ChatFormatting.YELLOW);
                 return;
@@ -480,7 +568,7 @@ public class Settlement extends SavedData {
         raidNumber++;
         raidTicks = raidDeaths = 0;
         raiders.clear();
-        int size = Math.min(12, 2 + campStrength / 2);
+        int size = Math.min(12, 1 + campStrength / 2);
         for (int i = 0; i < size; i++) {
             Pillager raider = spawnPillager(level, camp);
             if (raider != null) {
@@ -664,6 +752,83 @@ public class Settlement extends SavedData {
         mob.getNavigation().moveTo(step.getX() + 0.5, step.getY(), step.getZ() + 0.5, speed);
     }
 
+    // ----------------------------------------------------------- lights and walls
+
+    public void onPlaced(ServerLevel level, BlockPos pos) {
+        if (!founded || !Surroundings.isNear(center, pos)) {
+            return;
+        }
+        BlockPos at = pos.immutable();
+        if (Surroundings.isLight(level, at)) {
+            lights.add(at);
+        }
+        if (Surroundings.isBarrier(level, center, at)) {
+            barriers.add(at);
+        }
+        lookIn = LOOK_DELAY;
+        setDirty();
+    }
+
+    public void onBroken(BlockPos pos) {
+        if (founded && (lights.contains(pos) || barriers.contains(pos))) {
+            lookIn = LOOK_DELAY;
+            setDirty();
+        }
+    }
+
+    /** The villagers take in what the player has built around them. Each kind of thanks is given only once. */
+    private void lookAround(ServerLevel level) {
+        lights.removeIf(pos -> !Surroundings.isLight(level, pos));
+        barriers.removeIf(pos -> !Surroundings.isBarrier(level, center, pos));
+        boolean wasWalled = walled;
+        boolean wallStarted = Surroundings.sectorsCovered(level, center, barriers) >= SECTORS_NOTICED;
+        walled = wallStarted && Surroundings.isWalledOff(level, center);
+        lit = lights.size() >= LIGHTS_NOTICED && Surroundings.isFullyLit(level, center);
+
+        int lightNow = lit ? 2 : lights.size() >= LIGHTS_NOTICED ? 1 : 0;
+        Founder watcher = willing(Founder.ILSE, Founder.EDDA);
+        if (lightNow > lightThanks && watcher != null) {
+            lightThanks = lightNow;
+            thankEveryone(lightNow);
+            speak(level, watcher, lightNow == 1
+                    ? "Those torches are yours, aren't they? I can see who's coming up the road now."
+                    : "There isn't a dark corner left out there. I slept right through. I'd forgotten what that's like.");
+        }
+        int wallNow = walled ? 2 : wallStarted ? 1 : 0;
+        Founder builder = willing(Founder.BRAM, Founder.ILSE);
+        if (builder == null) {
+            return;
+        }
+        boolean bramGone = !isAlive(Founder.BRAM);
+        if (wallNow > wallThanks) {
+            wallThanks = wallNow;
+            thankEveryone(wallNow);
+            speak(level, builder, bramGone
+                    ? wallNow == 1 ? "You're building us a wall. Bram would have had opinions about it. Good ones, mostly."
+                            : "It goes all the way round. I wish Bram had seen this."
+                    : wallNow == 1 ? "Is that a wall you're starting? It's a bit crooked. Don't you dare stop."
+                            : "It goes all the way round. I walked it twice. Nothing is strolling in here tonight.");
+        } else if (wasWalled && !walled) {
+            speak(level, builder, "There's a way through the wall again. Something could walk right in.");
+        }
+    }
+
+    private void thankEveryone(int stage) {
+        residents.values().forEach(r -> r.trust = Math.min(100, r.trust + (stage == 1 ? 3 : 8)));
+    }
+
+    /** Someone still on speaking terms with the player, preferring the given people. */
+    @Nullable
+    private Founder willing(Founder... preferred) {
+        List<Founder> speaking = living().stream().filter(f -> residents.get(f).trust > -40).toList();
+        for (Founder founder : preferred) {
+            if (speaking.contains(founder)) {
+                return founder;
+            }
+        }
+        return speaking.isEmpty() ? null : speaking.getFirst();
+    }
+
     // ------------------------------------------------------------------ deaths
 
     public void onDeath(ServerLevel level, LivingEntity entity, DamageSource source) {
@@ -767,7 +932,7 @@ public class Settlement extends SavedData {
             return;
         }
         if (founder == Founder.MARA) {
-            talkToMara(player);
+            talkToMara(level, player);
             return;
         }
         if (mourned != null) {
@@ -786,6 +951,16 @@ public class Settlement extends SavedData {
             tell(player, founder, "I walked past the golem this morning and wasn't afraid of the dark. That's your iron, isn't it?");
             return;
         }
+        if (walled && level.random.nextInt(3) == 0) {
+            tell(player, founder, founder == Founder.BRAM
+                    ? "I go and lean on your wall some evenings. Just to check it. It's a good wall."
+                    : "I took a walk after dark, all along the inside of your wall. I haven't done that since we came here.");
+            return;
+        }
+        if (lit && level.random.nextInt(3) == 0) {
+            tell(player, founder, "We leave the shutters open at night now. All that light you put up, it seems a waste not to look at it.");
+            return;
+        }
         if (camp != null && level.random.nextBoolean()) {
             tell(player, founder, "You can see their smoke to the " + directionTo(camp) + ". There are more of them every time I look.");
             return;
@@ -799,20 +974,26 @@ public class Settlement extends SavedData {
         });
     }
 
-    private void talkToMara(ServerPlayer player) {
+    private void talkToMara(ServerLevel level, ServerPlayer player) {
         if (promise == Promise.MADE) {
-            int owed = IRON_PER_DELIVERY - delivered;
+            int owed = owed();
+            int more = ironForGolem(level);
             int minutes = Math.max(1, dueIn / 1200);
             tell(player, Founder.MARA, owed <= 0
-                    ? "You've brought everything I asked for. I'll need the same again in about " + minutes + " min."
+                    ? "You've brought everything I asked for. I'll need more in about " + minutes + " min."
+                            + (more > 0 ? " If you can spare extra now, " + more + " would finish the golem." : "")
                     : "I still need " + owed + " iron within about " + minutes + " min. My hands or the barrel, either is fine.");
             return;
         }
-        String ask = promise == Promise.DECLINED
+        int first = ironForGolem(level);
+        String offer = promise == Promise.DECLINED
                 ? "If you've changed your mind, the offer stands: "
-                : "I can build golems to protect us, but only with steady iron. ";
-        player.sendSystemMessage(line(Founder.MARA, ask + IRON_PER_DELIVERY + " ingots, every "
-                + (fast ? "two minutes" : "day") + ", for as long as you're able. Don't say yes unless you mean it. ")
+                : "I can build golems to protect us, but only with steady iron. "
+                + (golems.isEmpty() && first > 0 && first <= INGOTS_PER_BLOCK * STARTING_BLOCKS
+                        ? "I melted down everything we could spare, and it made half of one. It needs " + first + " more. "
+                        : "");
+        player.sendSystemMessage(line(Founder.MARA, offer + ask + " ingots, every "
+                + (fast ? "two minutes" : "day") + ", to begin with, for as long as you're able. Don't say yes unless you mean it. ")
                 .append(button("[I promise]", "/village promise", ChatFormatting.GREEN))
                 .append(" ")
                 .append(button("[I can't]", "/village decline", ChatFormatting.GRAY)));
@@ -846,11 +1027,13 @@ public class Settlement extends SavedData {
         residents.forEach((founder, r) -> text.append(founder.displayName).append(" the ").append(founder.job).append(": ")
                 .append(r.alive ? "trust " + r.trust : r.fate).append('\n'));
         text.append("Iron: ").append(promise == Promise.MADE
-                ? delivered + "/" + IRON_PER_DELIVERY + ", due in " + dueIn / STEP + "s, missed in a row: " + missedInRow
+                ? delivered + "/" + ask + ", due in " + dueIn / STEP + "s, missed in a row: " + missedInRow
                 : "no promise").append('\n');
         text.append("Golems: ").append(golems.size()).append('\n');
+        text.append("Your lights: ").append(lights.size()).append(lit ? " (no dark ground left)" : "")
+                .append(", wall: ").append(walled ? "closed" : barriers.isEmpty() ? "none" : "open").append('\n');
         text.append("Camp: ").append(camp == null ? "none" : camp.toShortString() + ", strength " + campStrength
-                + ", guards " + guards.size());
+                + ", guards " + guards.size() + ", next raid in " + Math.max(1, raidDue - period) + " period(s)");
         if (raidActive) {
             text.append("\nRaid ").append(raidNumber).append(": ").append(raiders.size()).append(" raiders left");
         }
@@ -922,6 +1105,7 @@ public class Settlement extends SavedData {
         tag.putInt("clock", clock);
         tag.putInt("period", period);
         tag.putString("promise", promise.name());
+        tag.putInt("ask", ask);
         tag.putInt("dueIn", dueIn);
         tag.putInt("delivered", delivered);
         tag.putInt("missedInRow", missedInRow);
@@ -932,6 +1116,7 @@ public class Settlement extends SavedData {
         }
         tag.putInt("campStrength", campStrength);
         tag.putInt("peaceUntil", peaceUntil);
+        tag.putInt("raidDue", raidDue);
         tag.put("guards", writeIds(guards));
         tag.putInt("raidNumber", raidNumber);
         tag.putBoolean("raidActive", raidActive);
@@ -939,6 +1124,13 @@ public class Settlement extends SavedData {
         tag.putInt("raidTicks", raidTicks);
         tag.putInt("raidDeaths", raidDeaths);
         tag.put("raiders", writeIds(raiders));
+        tag.putLongArray("lights", lights.stream().mapToLong(BlockPos::asLong).sorted().toArray());
+        tag.putLongArray("barriers", barriers.stream().mapToLong(BlockPos::asLong).sorted().toArray());
+        tag.putInt("lookIn", lookIn);
+        tag.putBoolean("lit", lit);
+        tag.putBoolean("walled", walled);
+        tag.putInt("lightThanks", lightThanks);
+        tag.putInt("wallThanks", wallThanks);
         return tag;
     }
 
@@ -965,6 +1157,8 @@ public class Settlement extends SavedData {
         s.clock = tag.getInt("clock");
         s.period = tag.getInt("period");
         s.promise = tag.contains("promise") ? Promise.valueOf(tag.getString("promise")) : Promise.NONE;
+        // Villages from before the promise could grow keep the amount they agreed on.
+        s.ask = tag.contains("ask") ? tag.getInt("ask") : s.promise == Promise.MADE ? MAX_ASK : FIRST_ASK;
         s.dueIn = tag.getInt("dueIn");
         s.delivered = tag.getInt("delivered");
         s.missedInRow = tag.getInt("missedInRow");
@@ -973,6 +1167,8 @@ public class Settlement extends SavedData {
         s.camp = NbtUtils.readBlockPos(tag, "camp").orElse(null);
         s.campStrength = tag.getInt("campStrength");
         s.peaceUntil = tag.getInt("peaceUntil");
+        s.raidDue = tag.contains("raidDue") ? tag.getInt("raidDue")
+                : s.period + PERIODS_BETWEEN_RAIDS - s.period % PERIODS_BETWEEN_RAIDS;
         readIds(tag, "guards", s.guards);
         s.raidNumber = tag.getInt("raidNumber");
         s.raidActive = tag.getBoolean("raidActive");
@@ -980,6 +1176,17 @@ public class Settlement extends SavedData {
         s.raidTicks = tag.getInt("raidTicks");
         s.raidDeaths = tag.getInt("raidDeaths");
         readIds(tag, "raiders", s.raiders);
+        for (long pos : tag.getLongArray("lights")) {
+            s.lights.add(BlockPos.of(pos));
+        }
+        for (long pos : tag.getLongArray("barriers")) {
+            s.barriers.add(BlockPos.of(pos));
+        }
+        s.lookIn = tag.getInt("lookIn");
+        s.lit = tag.getBoolean("lit");
+        s.walled = tag.getBoolean("walled");
+        s.lightThanks = tag.getInt("lightThanks");
+        s.wallThanks = tag.getInt("wallThanks");
         return s;
     }
 

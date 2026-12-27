@@ -9,6 +9,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestGenerator;
 import net.minecraft.gametest.framework.GameTestHelper;
@@ -26,9 +27,15 @@ import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.entity.npc.Villager;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.GameType;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.Rotation;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+import net.neoforged.neoforge.common.util.BlockSnapshot;
+import net.neoforged.neoforge.event.EventHooks;
 import net.neoforged.neoforge.gametest.GameTestHolder;
 import net.neoforged.neoforge.gametest.PrefixGameTestTemplate;
 
@@ -111,18 +118,31 @@ public class VillageTests {
             helper.assertTrue(s.deliver(level, new ItemStack(Items.IRON_INGOT, 5)) == 0, "Took iron without a promise");
             s.answerPromise(level, true);
             ItemStack iron = new ItemStack(Items.IRON_INGOT, 64);
-            helper.assertTrue(s.deliver(level, iron) == Settlement.IRON_PER_DELIVERY, "Wrong amount taken");
-            helper.assertTrue(iron.getCount() == 64 - Settlement.IRON_PER_DELIVERY, "Stack not reduced correctly");
+            helper.assertTrue(s.ironForGolem(level) == 18, "First golem costs " + s.ironForGolem(level));
+            helper.assertTrue(s.deliver(level, iron) == Settlement.FIRST_ASK, "Wrong amount taken");
+            helper.assertTrue(iron.getCount() == 64 - Settlement.FIRST_ASK, "Stack not reduced correctly");
             helper.assertTrue(level.getBlockState(s.pad().above()).is(Blocks.IRON_BLOCK), "No half-built golem on show");
             helper.assertTrue(s.golemCount() == 0, "Golem finished too early");
             s.skipPeriod(level);
             helper.assertTrue(s.missedInRow() == 0, "Kept promise counted as missed");
-            // The second delivery comes through the barrel, as a hopper or a Create contraption would bring it.
+            s.deliver(level, iron);
+            s.skipPeriod(level);
+            // The third delivery comes through the barrel, as a hopper or a Create contraption would bring it.
             ((Container) level.getBlockEntity(s.barrel())).setItem(3, iron);
             after(helper, 60, () -> {
-                helper.assertTrue(iron.getCount() == 64 - 2 * Settlement.IRON_PER_DELIVERY, "Barrel not used, left " + iron.getCount());
+                helper.assertTrue(iron.getCount() == 64 - 3 * Settlement.FIRST_ASK, "Barrel not used, left " + iron.getCount());
                 helper.assertTrue(s.golemCount() == 1, "Expected one golem, got " + s.golemCount());
                 helper.assertTrue(!level.getBlockState(s.pad()).is(Blocks.IRON_BLOCK), "Golem frame left behind");
+                helper.assertTrue(s.ironForGolem(level) == 36, "Second golem costs " + s.ironForGolem(level));
+                s.skipPeriod(level);
+                int grown = s.ask();
+                helper.assertTrue(grown > Settlement.FIRST_ASK && grown <= Settlement.FIRST_ASK + 3, "Ask went to " + grown);
+                ((Container) level.getBlockEntity(s.barrel())).clearContent();
+                for (int i = 0; i < 12; i++) {
+                    s.deliver(level, new ItemStack(Items.IRON_INGOT, 64));
+                    s.skipPeriod(level);
+                }
+                helper.assertTrue(s.ask() == Settlement.MAX_ASK, "Ask should level off, is " + s.ask());
                 helper.succeed();
             });
         });
@@ -145,8 +165,12 @@ public class VillageTests {
 
             player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(Items.IRON_INGOT, 20));
             player.interactOn(mara, InteractionHand.MAIN_HAND);
-            helper.assertTrue(s.delivered() == Settlement.IRON_PER_DELIVERY, "Mara did not take the iron");
-            helper.assertTrue(player.getMainHandItem().getCount() == 2, "Wrong change: " + player.getMainHandItem());
+            helper.assertTrue(s.delivered() == Settlement.FIRST_ASK, "Mara did not take the iron");
+            helper.assertTrue(player.getMainHandItem().getCount() == 14, "Wrong change: " + player.getMainHandItem());
+            // A second click offers extra, enough here to finish the first golem on the first day.
+            player.interactOn(mara, InteractionHand.MAIN_HAND);
+            helper.assertTrue(s.golemCount() == 1, "Extra iron did not finish the golem");
+            helper.assertTrue(player.getMainHandItem().getCount() == 2, "Mara took too much: " + player.getMainHandItem());
 
             player.setItemInHand(InteractionHand.MAIN_HAND, new ItemStack(Items.TOTEM_OF_UNDYING));
             player.interactOn(mara, InteractionHand.MAIN_HAND);
@@ -158,6 +182,100 @@ public class VillageTests {
             }
             level.getServer().getPlayerList().remove(player);
             helper.succeed();
+        });
+    }
+
+    private static void place(ServerPlayer player, BlockPos pos, Block block) {
+        BlockSnapshot before = BlockSnapshot.create(player.level().dimension(), player.level(), pos);
+        player.level().setBlockAndUpdate(pos, block.defaultBlockState());
+        EventHooks.onBlockPlace(player, before, Direction.UP);
+    }
+
+    @GameTest(template = "empty", batch = "torches", timeoutTicks = 900)
+    public static void torchesAreNoticed(GameTestHelper helper) {
+        village(helper, s -> {
+            ServerLevel level = helper.getLevel();
+            ServerPlayer player = helper.makeMockServerPlayerInLevel();
+            int trust = s.resident(Founder.OSWIN).trust();
+            // The first one goes down the way a player does it.
+            BlockPos ground = s.center().offset(-18, -1, -14);
+            player.moveTo(Vec3.atBottomCenterOf(ground.offset(1, 1, 0)));
+            ItemStack torches = new ItemStack(Items.TORCH, 1);
+            player.setItemInHand(InteractionHand.MAIN_HAND, torches);
+            player.gameMode.useItemOn(player, level, torches, InteractionHand.MAIN_HAND,
+                    new BlockHitResult(Vec3.atCenterOf(ground).add(0, 0.5, 0), Direction.UP, ground, false));
+            helper.assertTrue(level.getBlockState(ground.above()).is(Blocks.TORCH), "Torch not placed");
+            for (int x = -9; x <= 0; x += 9) {
+                place(player, s.center().offset(x, 0, -14), Blocks.TORCH);
+            }
+            after(helper, 120, () -> {
+                helper.assertTrue(s.lightThanks() == 0, "Three torches were enough");
+                place(player, s.center().offset(9, 0, -14), Blocks.TORCH);
+                after(helper, 120, () -> {
+                    helper.assertTrue(s.lightThanks() == 1 && !s.isLit(), "Four torches: thanks " + s.lightThanks());
+                    helper.assertTrue(s.resident(Founder.OSWIN).trust() == trust + 3, "No trust for torches");
+                    for (int x = -18; x <= 18; x += 9) {
+                        place(player, s.center().offset(x, 0, -14), Blocks.TORCH);
+                        place(player, s.center().offset(x, 0, 14), Blocks.TORCH);
+                    }
+                    place(player, s.center().offset(-18, 0, 3), Blocks.TORCH);
+                    place(player, s.center().offset(18, 0, 3), Blocks.TORCH);
+                    after(helper, 120, () -> {
+                        helper.assertTrue(s.isLit() && s.lightThanks() == 2, "Village still dark");
+                        helper.assertTrue(s.resident(Founder.OSWIN).trust() == trust + 11, "No trust for a lit village");
+                        level.getServer().getPlayerList().remove(player);
+                        helper.succeed();
+                    });
+                });
+            });
+        });
+    }
+
+    private static List<BlockPos> ring(Settlement s) {
+        List<BlockPos> ring = new ArrayList<>();
+        for (int x = -16; x <= 16; x++) {
+            for (int z = -12; z <= 12; z++) {
+                if (Math.abs(x) == 16 || Math.abs(z) == 12) {
+                    ring.add(s.center().offset(x, 0, z));
+                }
+            }
+        }
+        return ring;
+    }
+
+    @GameTest(template = "empty", batch = "wall", timeoutTicks = 1200)
+    public static void wallsAreNoticed(GameTestHelper helper) {
+        village(helper, s -> {
+            ServerLevel level = helper.getLevel();
+            ServerPlayer player = helper.makeMockServerPlayerInLevel();
+            // A small house outside the village is not a wall.
+            for (BlockPos pos : BlockPos.betweenClosed(s.center().offset(20, 0, -2), s.center().offset(24, 3, 2))) {
+                place(player, pos.immutable(), Blocks.OAK_PLANKS);
+            }
+            after(helper, 120, () -> {
+                helper.assertTrue(s.wallThanks() == 0, "A house was taken for a wall");
+                ring(s).forEach(pos -> place(player, pos, Blocks.COBBLESTONE));
+                after(helper, 120, () -> {
+                    helper.assertTrue(s.wallThanks() == 1 && !s.isWalled(), "One block high should be a start, not a wall");
+                    ring(s).forEach(pos -> place(player, pos.above(), Blocks.COBBLESTONE));
+                    after(helper, 120, () -> {
+                        helper.assertTrue(s.isWalled() && s.wallThanks() == 2, "Closed wall not noticed");
+                        BlockPos gap = s.center().offset(16, 0, 0);
+                        player.setGameMode(GameType.CREATIVE);
+                        player.gameMode.destroyBlock(gap.above());
+                        player.gameMode.destroyBlock(gap);
+                        after(helper, 120, () -> {
+                            helper.assertTrue(!s.isWalled(), "Gap not noticed");
+                            place(player, gap, Blocks.OAK_FENCE_GATE);
+                            after(helper, 120, () -> {
+                                helper.assertTrue(s.isWalled(), "A gate should close the wall");
+                                level.getServer().getPlayerList().remove(player);
+                                helper.succeed();
+                            });
+                        });
+                    });
+                });
+            });
         });
     }
 
@@ -197,6 +315,8 @@ public class VillageTests {
             s.answerPromise(level, true);
             s.deliver(level, new ItemStack(Items.IRON_INGOT, 7));
             makeCamp(helper, s);
+            level.setBlockAndUpdate(s.center().offset(15, 0, 0), Blocks.GLOWSTONE.defaultBlockState());
+            s.onPlaced(level, s.center().offset(15, 0, 0));
             CompoundTag first = s.save(new CompoundTag(), level.registryAccess());
             CompoundTag second = Settlement.load(first.copy(), level.registryAccess()).save(new CompoundTag(), level.registryAccess());
             // Sets have no fixed order, so compare their sizes and everything else exactly.
